@@ -1,6 +1,6 @@
 import asyncio
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, List, Type, TypeVar
+from typing import TYPE_CHECKING, Any, Type, TypeVar
 
 import httpx
 from pydantic import BaseModel
@@ -151,6 +151,11 @@ class BaseClient(ABC):
                 payload["site"] = [1, 2]
 
         logger.debug("Request payload: {}, url: {}", truncate_log_value(payload), url)
+        endpoint = getattr(schema.endpoint, "value", schema.endpoint)
+        logger.info(
+            "Provider call",
+            extra={"data": {"endpoint": endpoint, "cache_result": "miss"}},
+        )
 
         if schema.method == "GET":
             response = await self._make_request(

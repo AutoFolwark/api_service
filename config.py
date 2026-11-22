@@ -1,7 +1,7 @@
 from enum import Enum
 
 from dotenv import load_dotenv
-from pydantic import AliasChoices, Field
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from core.utils import load_secrets

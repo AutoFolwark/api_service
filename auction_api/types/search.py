@@ -58,20 +58,6 @@ class DirectionEnum(str, Enum):
     DESC = "DESC"
 
 
-class VehicleTypeEnum(str, Enum):
-    AUTOMOBILE = "automobile"
-    TRUCK = "truck"
-    TRAILERS = "trailers"
-    MOTORCYCLE = "motorcycle"
-    BOAT = "boat"
-    ATV = "atv"
-    WATERCRAFT = "watercraft"
-    BUS = "bus"
-    INDUSTRIAL_EQUIPMENT = "industrial_equipment"
-    JET_SKY = "jet_sky"
-    OTHER = "other"
-
-
 class SellerTypeEnum(str, Enum):
     INSURANCE = "insurance"
     DEALER = "dealer"
@@ -105,8 +91,12 @@ class CommonSearchParams(SiteIn):
     drive: list[str] | None = Field(None, description="Drive types")
     color: str | None = Field(None, description="Exterior color")
     damage_pr: list[str] | None = Field(None, description="Primary damage types")
-    engine_size_from: float | None = Field(None, ge=0, description="Engine size from, liters")
-    engine_size_to: float | None = Field(None, ge=0, description="Engine size to, liters")
+    engine_size_from: float | None = Field(
+        None, ge=0, description="Engine size from, liters"
+    )
+    engine_size_to: float | None = Field(
+        None, ge=0, description="Engine size to, liters"
+    )
 
     document: list[str] | None = Field(None, description="Document types")
     odometer_min: int | None = Field(None, ge=0, description="Minimum odometer")

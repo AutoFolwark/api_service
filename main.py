@@ -1,6 +1,5 @@
 from contextlib import asynccontextmanager
 
-import redis
 import uvicorn
 from fastapi import APIRouter, FastAPI
 from fastapi_cache import FastAPICache
@@ -16,13 +15,15 @@ from routers.v1.sales_history import sales_history_router
 from routers.v1.similar_archived_sales import similar_sales_router
 from routers.v1.sitemaps import sitemaps_router
 from routers.v1.title_indicators import title_indicators_router
+from services import redis_client
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    redis_client = redis.Redis.from_url(settings.REDIS_URL)
-    FastAPICache.init(RedisBackend(redis_client), prefix="fastapi-cache")
+    cache_redis = await redis_client.init_redis()
+    FastAPICache.init(RedisBackend(cache_redis), prefix="fastapi-cache")
     yield
+    await redis_client.close_redis()
 
 
 docs_url = "/docs" if settings.enable_docs else None

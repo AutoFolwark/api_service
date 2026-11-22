@@ -1,14 +1,15 @@
-from routers.v1.lots import _HTTP_URL_FIELDS, saved_lot_to_basic
+from services.saved_lots_read import _HTTP_URL_FIELDS, saved_lot_to_model
 
 
 class _Row:
     def __init__(self, **values):
+        self.is_deleted = False
         for name, value in values.items():
             setattr(self, name, value)
 
 
-def test_saved_lot_row_maps_to_basic_lot():
-    lot = saved_lot_to_basic(
+def test_saved_lot_row_maps_to_history_lot():
+    lot = saved_lot_to_model(
         _Row(
             lot_id="46314494",
             site=2,
@@ -20,7 +21,6 @@ def test_saved_lot_row_maps_to_basic_lot():
         )
     )
 
-    assert lot is not None
     assert lot.lot_id == 46314494
     assert lot.site == 2
     assert lot.base_site == "iaai"
@@ -33,7 +33,7 @@ def test_saved_lot_row_maps_to_basic_lot():
 def test_invalid_image_url_is_dropped_instead_of_losing_the_lot():
     assert {"link", "link_img_hd", "link_img_small"} <= _HTTP_URL_FIELDS
 
-    lot = saved_lot_to_basic(
+    lot = saved_lot_to_model(
         _Row(
             lot_id="42",
             site=1,
@@ -47,7 +47,6 @@ def test_invalid_image_url_is_dropped_instead_of_losing_the_lot():
         )
     )
 
-    assert lot is not None
     assert lot.lot_id == 42
     assert lot.make == "Mazda"
     assert lot.model == "6"

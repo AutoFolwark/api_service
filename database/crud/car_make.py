@@ -6,10 +6,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from database.crud.base import BaseService
 from database.models import VehicleType
 from database.models.car_make import Make
-from database.schemas.filters import FilterCreate, FilterUpdate
 
 
-class MakeService(BaseService[Make, FilterCreate, FilterUpdate]):
+class MakeService(BaseService[Make]):
     def __init__(self, session: AsyncSession):
         super().__init__(Make, session)
 

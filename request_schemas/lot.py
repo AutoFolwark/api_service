@@ -9,7 +9,7 @@ class LotByIDIn(SiteIn):
 
 
 class LotByVINIn(SiteIn):
-    vin: str = Field(..., description="VIN of vehicle")
+    vin: str = Field(..., max_length=64, description="VIN of vehicle")
 
 
 class GetAveragedPriceIn(BaseModel):
@@ -32,4 +32,12 @@ class StatItem(BaseModel):
 
 
 class StatisticsData(RootModel[dict[str, StatItem]]):
+    pass
+
+
+class SaleHistoryInfoIn(BaseModel):
+    ids: list[str] = Field(..., max_length=30, description="Lot ids, maximum 30")
+
+
+class SaleHistoryInfoOut(RootModel[dict | list]):
     pass

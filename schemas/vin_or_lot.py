@@ -6,8 +6,4 @@ from request_schemas.lot import SiteIn
 
 class VinOrLotIn(SiteIn):
     site: DefinedSiteEnum | None = Field(None, description="Auction of vehicle")
-    vin_or_lot: str
-
-    @classmethod
-    def validate_site(cls, v):
-        return v
+    vin_or_lot: str = Field(..., max_length=64)

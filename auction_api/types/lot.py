@@ -3,10 +3,6 @@ from enum import Enum
 from typing import Optional
 
 from pydantic import BaseModel, Field, HttpUrl, model_validator
-from requests.compat import has_simplejson
-
-from auction_api.utils import AuctionApiUtils
-from core.logger import logger
 
 
 class FormGetType(str, Enum):
@@ -70,24 +66,29 @@ class BasicLot(BaseModel):
     seller_type: Optional[str] = None
     vehicle_score: Optional[str] = None
     form_get_type: FormGetType = Field(default=FormGetType.HISTORY)
+    form_get_type_explicit: bool = Field(default=False, exclude=True)
 
-    @model_validator(mode="after")
+    @model_validator(mode="before")
     @classmethod
-    def validate_together(cls, data):
-        try:
-            auction_date = data.auction_date
-            if auction_date:
-                now = datetime.now(UTC)
-                if auction_date > now:
-                    data.form_get_type = FormGetType.ACTIVE
-                else:
-                    data.form_get_type = FormGetType.HISTORY
-            else:
-                if hasattr(data, "sale_date"):
-                    data.form_get_type = FormGetType.HISTORY
-        except Exception as e:
-            logger.exception(f"Failed to parse auction_date: {e}")
-            data.form_get_type = FormGetType.HISTORY
+    def fill_missing_form_get_type(cls, data):
+        if not isinstance(data, dict):
+            return data
+        data["form_get_type_explicit"] = bool(data.get("form_get_type"))
+        if data.get("form_get_type"):
+            return data
+        auction_date = data.get("auction_date")
+        if not auction_date:
+            data["form_get_type"] = FormGetType.HISTORY
+            return data
+        if isinstance(auction_date, str):
+            parsed = datetime.fromisoformat(auction_date.replace("Z", "+00:00"))
+        else:
+            parsed = auction_date
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        data["form_get_type"] = (
+            FormGetType.ACTIVE if parsed > datetime.now(UTC) else FormGetType.HISTORY
+        )
         return data
 
 
@@ -104,20 +105,15 @@ class SaleHistoryItem(BaseModel):
     buyer_country: str | None = None
     vehicle_type: str | None = None
 
-    @model_validator(mode="before")
-    @classmethod
-    def validate_together(cls, data: dict):
-        base_site = data.get("base_site")
-        site = data.get("site")
-
-        if not base_site:
-            data["base_site"] = AuctionApiUtils.num_to_auction_name(site)
-
-        return data
-
 
 class BasicHistoryLot(BasicLot):
     sale_history: Optional[list[SaleHistoryItem]] = None
     sale_date: Optional[datetime] = None
     sale_status: Optional[str] = None
     purchase_price: Optional[int] = None
+
+
+class CatalogLot(BasicLot):
+    """Lot from GET /cars/lot-id/web. The response is one lot and includes sale_histories_count."""
+
+    sale_histories_count: Optional[int] = None
