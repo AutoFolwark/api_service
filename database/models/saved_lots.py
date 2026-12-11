@@ -95,8 +95,10 @@ class SavedLots(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+    # Feed timestamp only. Other writes must not move it, or a later feed
+    # row looks older and the upsert skips the lot.
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+        DateTime(timezone=True), server_default=func.now()
     )
 
     is_deleted: Mapped[bool] = mapped_column(default=False)

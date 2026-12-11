@@ -6,6 +6,7 @@ from auction_api.utils import AuctionApiUtils
 from dependencies.auction_api_service import get_auction_api_service
 from request_schemas.lot import LotByIDIn
 from schemas.sale_history import SaleHistoryOut
+from services.provider_cache import cached_provider_call, sale_history_ttl
 
 sales_history_router = APIRouter()
 
@@ -17,8 +18,11 @@ async def get_sales_history(
     data: LotByIDIn = Query(...),
     api: AuctionApiClient = Depends(get_auction_api_service),
 ) -> list[SaleHistoryOut]:
-    result: BasicHistoryLot = await api.request_with_schema(
-        AuctionApiClient.GET_LOT_HISTORY_BY_ID, data
+    result: BasicHistoryLot = await cached_provider_call(
+        api,
+        AuctionApiClient.GET_LOT_HISTORY_BY_ID,
+        data,
+        ttl=sale_history_ttl,
     )
     sales_history = result.sale_history or []
 

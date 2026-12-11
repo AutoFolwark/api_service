@@ -1,10 +1,12 @@
 import asyncio
 import time
+from enum import Enum
 from typing import Any
 
 import httpx
 import orjson
 from loguru import logger
+from sqlalchemy import exists, func, select
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from auction_api.api import AuctionApiClient
@@ -14,13 +16,23 @@ from aws_lambda_functions.saved_lots_upsert import (
     save_lot_records,
     terminate_stale_save_sessions,
 )
-from database.db.session import engine_async
+from database.db.session import AsyncSessionLocal, engine_async
+from database.models.saved_lots import SavedLots
 
 PAGE_SIZE = 5000
 WORKERS = 3
 FETCH_ATTEMPTS = 3
 FETCH_TIMEOUT_SECONDS = 90
 FETCH_RETRY_DELAY_SECONDS = 2
+LOTS_VERIFY_MAX_DIFF_PERCENT = 5.0
+
+
+class FullLoadMode(str, Enum):
+    # Empty table only: load everything and overwrite rows.
+    BOOTSTRAP = "bootstrap"
+    # Weekly check: add missing lots, update stale ones, and clear is_deleted
+    # for every lot still present in the current catalog.
+    VERIFY = "verify"
 
 
 async def _fetch_all_lot_page(
@@ -112,6 +124,8 @@ async def _fetch_all_lots(
     api: AuctionApiClient,
     client: httpx.AsyncClient,
     save_engine: AsyncEngine,
+    replace: bool,
+    undelete: bool,
 ) -> tuple[int, int]:
     logger.info("Fetching all lots")
     try:
@@ -183,7 +197,9 @@ async def _fetch_all_lots(
     async def save_page(page: int, records: list[tuple[Any, ...]]) -> tuple[int, float]:
         logger.debug("Saving all-lot page {} ({} records)", page, len(records))
         started_at = time.perf_counter()
-        saved = await save_lot_records(records, save_engine, replace=True)
+        saved = await save_lot_records(
+            records, save_engine, replace=replace, undelete=undelete
+        )
         return saved, time.perf_counter() - started_at
 
     async def record_progress(
@@ -280,8 +296,43 @@ async def _fetch_all_lots(
     return fetched_count, saved_count
 
 
-async def _async_lambda_handler() -> dict:
-    logger.info("Starting full lot load")
+async def _has_saved_lots() -> bool:
+    async with AsyncSessionLocal() as session:
+        return bool(
+            await session.scalar(select(exists().where(SavedLots.id.is_not(None))))
+        )
+
+
+async def _count_active_lots() -> int:
+    async with AsyncSessionLocal() as session:
+        return (
+            await session.scalar(
+                select(func.count())
+                .select_from(SavedLots)
+                .where(SavedLots.is_deleted.is_(False))
+            )
+            or 0
+        )
+
+
+def _verification_summary(
+    active_before: int, active_after: int, fetched_count: int
+) -> dict:
+    diff_percent = (
+        abs(active_after - fetched_count) / fetched_count * 100
+        if fetched_count
+        else 0.0
+    )
+    return {
+        "active_before": active_before,
+        "active_after": active_after,
+        "added_count": active_after - active_before,
+        "feed_vs_db_diff_percent": round(diff_percent, 2),
+        "within_threshold": diff_percent <= LOTS_VERIFY_MAX_DIFF_PERCENT,
+    }
+
+
+async def _load(replace: bool, undelete: bool) -> tuple[int, int]:
     save_engine = create_save_engine(pool_size=WORKERS)
     try:
         try:
@@ -297,36 +348,65 @@ async def _async_lambda_handler() -> dict:
                 max_keepalive_connections=WORKERS,
             ),
         ) as http_client:
-            api = AuctionApiClient()
-            fetched_count, saved_count = await _fetch_all_lots(
-                api, http_client, save_engine
+            return await _fetch_all_lots(
+                AuctionApiClient(), http_client, save_engine, replace, undelete
             )
-            logger.info(
-                "Full lot load complete: {} lots fetched, {} saved",
-                fetched_count,
-                saved_count,
-            )
-            return {
-                "fetched_count": fetched_count,
-                "saved_count": saved_count,
-            }
     finally:
         await save_engine.dispose()
 
 
+def _mode_from_event(event: Any) -> FullLoadMode:
+    raw = event.get("mode") if isinstance(event, dict) else None
+    return FullLoadMode(raw) if raw else FullLoadMode.VERIFY
+
+
+async def _async_lambda_handler(mode: FullLoadMode) -> dict:
+    if mode is FullLoadMode.BOOTSTRAP and await _has_saved_lots():
+        logger.info("saved_lots already populated; bootstrap not needed")
+        return {"mode": mode.value, "skipped": "already_populated"}
+
+    active_before = await _count_active_lots()
+    logger.info(
+        "Starting full lot load",
+        extra={"mode": mode.value, "active_before": active_before},
+    )
+    fetched_count, saved_count = await _load(
+        replace=mode is FullLoadMode.BOOTSTRAP,
+        undelete=mode is FullLoadMode.VERIFY,
+    )
+    summary = {
+        "mode": mode.value,
+        "fetched_count": fetched_count,
+        "saved_count": saved_count,
+        **_verification_summary(
+            active_before, await _count_active_lots(), fetched_count
+        ),
+    }
+    if summary["within_threshold"]:
+        logger.info("Full lot load verified", extra=summary)
+    else:
+        logger.warning(
+            "Full lot load: active saved lots differ from the feed by more than "
+            f"{LOTS_VERIFY_MAX_DIFF_PERCENT}%",
+            extra=summary,
+        )
+    return summary
+
+
 def lambda_handler(event, context):
     started_at = time.perf_counter()
+    mode = _mode_from_event(event)
 
     async def run() -> dict:
         try:
-            return await _async_lambda_handler()
+            return await _async_lambda_handler(mode)
         finally:
             await engine_async.dispose()
 
     try:
         return asyncio.run(run())
     except Exception:
-        logger.exception("Full lot load failed")
+        logger.exception("Full lot load failed", extra={"mode": mode.value})
         raise
     finally:
         logger.info(
@@ -336,5 +416,7 @@ def lambda_handler(event, context):
 
 
 if __name__ == "__main__":
-    result = lambda_handler(None, None)
+    import sys
+
+    result = lambda_handler({"mode": sys.argv[1]} if len(sys.argv) > 1 else None, None)
     print(result)

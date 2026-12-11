@@ -1,12 +1,11 @@
 import asyncio
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, List, Type, TypeVar
+from typing import TYPE_CHECKING, Any, Type, TypeVar
 
 import httpx
 from pydantic import BaseModel
-from rfc9457 import BadRequestProblem, NotFoundProblem
+from rfc9457 import BadRequestProblem, NotFoundProblem, ServerProblem
 
-from auction_api.types.common import SiteEnum
 from core.logger import log_async_execution_time, logger, truncate_log_value
 
 from .types import BaseClientIn
@@ -25,6 +24,48 @@ RETRYABLE_REQUEST_ERRORS = (
     httpx.RemoteProtocolError,
     httpx.DecodingError,
 )
+
+# A lot lookup accepts site=all. The provider call leaves site off so it is not
+# filtered to one auction. Search calls still ask both auctions.
+_ALL_SITE_VALUES = {"all", "3"}
+_OMIT_SITE_ENDPOINTS = {
+    "cars/lot-id/web",
+    "cars/current-bid",
+    "sale-histories/lot-id",
+}
+_REJECTED_REQUEST_STATUSES = {httpx.codes.BAD_REQUEST, httpx.codes.UNPROCESSABLE_ENTITY}
+
+
+class ProviderUnavailableProblem(ServerProblem):
+    """The provider failed or refused us (5xx, 429, auth). Never cache as not-found."""
+
+    title = "Auction provider unavailable"
+    status = 502
+
+
+def provider_status_problem(status_code: int) -> Exception:
+    if status_code == httpx.codes.NOT_FOUND:
+        return NotFoundProblem("Lot not found")
+    if status_code in _REJECTED_REQUEST_STATUSES:
+        return BadRequestProblem(detail="Auction provider rejected the request")
+    return ProviderUnavailableProblem(
+        detail=f"Auction provider returned HTTP {status_code}"
+    )
+
+
+def provider_params(schema: "EndpointSchema", data: BaseModel) -> dict:
+    payload = data.model_dump(exclude_none=True, mode="json")
+    site_val = payload.get("site")
+    if site_val is None:
+        return payload
+    if str(site_val).lower() not in _ALL_SITE_VALUES:
+        return payload
+    endpoint = getattr(schema.endpoint, "value", schema.endpoint)
+    if endpoint in _OMIT_SITE_ENDPOINTS:
+        payload.pop("site", None)
+    else:
+        payload["site"] = [1, 2]
+    return payload
 
 
 class BaseClient(ABC):
@@ -138,17 +179,10 @@ class BaseClient(ABC):
 
     @log_async_execution_time("Request to external API")
     async def request_with_schema(
-        self, schema: "EndpointSchema", data: BaseModel, **kwargs
+        self, schema: "EndpointSchema", data: BaseModel
     ) -> Type[T]:
-        url = self._build_url(schema.endpoint.format(**kwargs))
-
-        payload = data.model_dump(exclude_none=True, mode="json")
-
-        site_val = payload.get("site")
-        if site_val is not None:
-            normalized = str(site_val).lower()
-            if normalized in {SiteEnum.ALL_NUM, SiteEnum.ALL}:
-                payload["site"] = [1, 2]
+        url = self._build_url(getattr(schema.endpoint, "value", schema.endpoint))
+        payload = provider_params(schema, data)
 
         logger.debug("Request payload: {}, url: {}", truncate_log_value(payload), url)
 
@@ -196,7 +230,7 @@ class BaseClient(ABC):
                     }
                 },
             )
-            raise NotFoundProblem("Lot not found")
+            raise provider_status_problem(response.status_code)
 
         if response_data is None:
             logger.error(

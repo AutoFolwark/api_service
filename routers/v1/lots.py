@@ -1,19 +1,16 @@
 from datetime import UTC, datetime
 from typing import get_args
 
-from fastapi import APIRouter, Depends, Query
-from fastapi_cache import default_key_builder
+from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi_cache.decorator import cache
 from pydantic import HttpUrl, ValidationError
-from rfc9457 import NotFoundProblem
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from auction_api.api import AuctionApiClient
 from auction_api.types.common import DefinedSiteEnum
 from auction_api.types.lot import BasicHistoryLot, BasicLot
 from auction_api.types.search import BasicManyCurrentLots, CurrentSearchParams
-from auction_api.utils import AuctionApiUtils, get_lot_vin_or_lot_id
+from auction_api.utils import get_lot_vin_or_lot_id
 from core.logger import logger
 from database.db.session import get_async_db
 from database.models.saved_lots import SavedLots
@@ -21,6 +18,8 @@ from dependencies.auction_api_service import get_auction_api_service
 from request_schemas.lot import CurrentBidOut, LotByIDIn
 from schemas.vin_or_lot import VinOrLotIn
 from services.field_translations import get_locale, translate_lot_response
+from services.http_cache import query_key_builder
+from services.saved_lots_read import find_saved_vin_or_lot
 from services.search_query_decoder import apply_decoded_search, decode_search_query
 from services.transform_slugs import transform_slugs
 
@@ -70,19 +69,7 @@ async def _get_lots_from_db(
     site: DefinedSiteEnum | None,
     vin_or_lot: str,
 ) -> BasicLot | list[BasicLot] | None:
-    statement = select(SavedLots).where(SavedLots.is_deleted.is_(False))
-    if vin_or_lot.isdigit():
-        statement = statement.where(SavedLots.lot_id == vin_or_lot)
-    else:
-        statement = statement.where(SavedLots.vin == vin_or_lot)
-    if site is not None:
-        site_num = AuctionApiUtils.normalize_auction_to_num(site)
-        if site_num is not None and site_num != AuctionApiUtils.AUCTION_NUM["all"]:
-            statement = statement.where(SavedLots.site == site_num)
-    statement = statement.order_by(
-        SavedLots.auction_date.desc().nulls_last(), SavedLots.id.desc()
-    )
-    rows = (await db.execute(statement)).scalars().all()
+    rows = await find_saved_vin_or_lot(db, site, vin_or_lot)
     if not rows:
         return None
     lots = []
@@ -90,8 +77,21 @@ async def _get_lots_from_db(
         lot = saved_lot_to_basic(row)
         if lot is not None:
             lots.append(lot)
-    # An empty list means the rows exist but none mapped. That is not a cache miss.
+    # An empty list means the rows exist but none mapped.
     return lots[0] if len(lots) == 1 else lots
+
+
+@cache(expire=60 * 15, namespace="lot-lookup", key_builder=query_key_builder)
+async def _provider_lookup(
+    *,
+    request: Request,
+    response: Response,
+    data: VinOrLotIn,
+    api: AuctionApiClient,
+    locale: str,
+):
+    lots = await get_lot_vin_or_lot_id(api, data.site, data.vin_or_lot)
+    return translate_lot_response(lots, locale)
 
 
 @cars_router.get(
@@ -99,8 +99,9 @@ async def _get_lots_from_db(
     response_model=list[BasicLot] | list[BasicHistoryLot] | BasicLot | BasicHistoryLot,
     description="Get lot by vin or lot id",
 )
-@cache(expire=60 * 15, key_builder=default_key_builder)
 async def get_by_lot_id_or_vin(
+    request: Request,
+    response: Response,
     data: VinOrLotIn = Query(...),
     api: AuctionApiClient = Depends(get_auction_api_service),
     db: AsyncSession = Depends(get_async_db),
@@ -110,21 +111,28 @@ async def get_by_lot_id_or_vin(
         "New request to get lot by vin or lot",
         extra={"data": data.model_dump(mode="json")},
     )
-    logger.debug("Looking up for lot in db first")
 
-    vin_or_lot = data.vin_or_lot.replace(" ", "").upper()
-    lots = await _get_lots_from_db(db, data.site, vin_or_lot)
-    if lots is not None:
-        if not lots:
-            raise NotFoundProblem("Lot not found")
-        return translate_lot_response(lots, locale)
+    # Only the provider answer is cached. A saved-lots answer is a stand-in for an
+    # outage or a miss and must not outlive it.
+    try:
+        return await _provider_lookup(
+            request=request, response=response, data=data, api=api, locale=locale
+        )
+    except Exception as error:
+        provider_error = error
 
-    logger.debug(
-        "Lot not found in db, requesting auction api", extra={"vin_or_lot": vin_or_lot}
+    logger.info(
+        "Provider lookup failed, reading saved lots",
+        extra={
+            "vin_or_lot": data.vin_or_lot,
+            "site": data.site,
+            "error": str(provider_error),
+        },
     )
-    return translate_lot_response(
-        await get_lot_vin_or_lot_id(api, data.site, vin_or_lot), locale
-    )
+    lots = await _get_lots_from_db(db, data.site, data.vin_or_lot)
+    if not lots:
+        raise provider_error
+    return translate_lot_response(lots, locale)
 
 
 @cars_router.get(
@@ -132,7 +140,7 @@ async def get_by_lot_id_or_vin(
     response_model=CurrentBidOut,
     description="Get current bid for lot by its lot_id",
 )
-@cache(expire=60 * 5, key_builder=default_key_builder)
+@cache(expire=60 * 5, key_builder=query_key_builder)
 async def get_current_bid(
     data: LotByIDIn = Query(),
     api: AuctionApiClient = Depends(get_auction_api_service),
@@ -145,7 +153,7 @@ async def get_current_bid(
 
 
 @cars_router.get("", response_model=BasicManyCurrentLots)
-@cache(expire=60 * 60, key_builder=default_key_builder)
+@cache(expire=60 * 60, key_builder=query_key_builder)
 async def get_current_lots(
     api: AuctionApiClient = Depends(get_auction_api_service),
     db: AsyncSession = Depends(get_async_db),

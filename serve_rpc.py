@@ -17,6 +17,7 @@ from config import Environment, settings
 from core.logger import logger
 from rpc_server.health import HealthCheckServicer
 from rpc_server.lot_rpc import LotRpc
+from services import redis_client
 
 
 class GracefulServer:
@@ -79,12 +80,20 @@ class GracefulServer:
 
 
 async def main():
+    try:
+        await redis_client.init_redis()
+    except Exception:
+        logger.exception(
+            "Redis cache is unavailable; provider calls will not be cached"
+        )
     server = GracefulServer()
     try:
         await server.serve()
     except Exception as e:
         logger.error(f"Server error: {e}", exc_info=True)
         sys.exit(1)
+    finally:
+        await redis_client.close_redis()
 
 
 if __name__ == "__main__":

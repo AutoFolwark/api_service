@@ -1,7 +1,7 @@
 import json
 import traceback
 from functools import wraps
-from typing import Any, Callable, Dict, Optional, TypeVar
+from typing import Any, Dict, Optional, TypeVar
 
 import grpc
 import redis.asyncio as redis
@@ -10,11 +10,18 @@ from rfc9457 import BadRequestProblem, NotFoundProblem
 from auction_api.api import AuctionApiClient, EndpointSchema
 from auction_api.types.search import CurrentSearchParams, SellerTypeEnum, SiteEnum
 from auction_api.utils import get_lot_vin_or_lot_id
+from basic_api.base_client import ProviderUnavailableProblem
 from config import settings
 from core.logger import logger
 from request_schemas.lot import GetAveragedPriceIn, LotByIDIn
 from rpc_server.cache import CacheKeyBuilder, RedisCache
 from rpc_server.gen.python.auction.v1 import lot_pb2, lot_pb2_grpc
+from services.provider_cache import (
+    TTL_HISTORY_CARS_SIMILAR,
+    _serialize,
+    cached_provider_call,
+    sale_history_ttl,
+)
 
 T = TypeVar("T")
 
@@ -36,6 +43,10 @@ def handle_grpc_errors(method_name: str):
             except ValueError as e:
                 self._log_error("warning", e, method=method_name)
                 self._set_invalid_argument_error(context, f"Invalid parameters: {e}")
+                return self._get_empty_response(func.__name__)
+            except ProviderUnavailableProblem as e:
+                self._log_error("error", e, method=method_name)
+                self._set_unavailable_error(context)
                 return self._get_empty_response(func.__name__)
             except Exception as e:
                 self._log_error("error", e, method=method_name)
@@ -123,6 +134,11 @@ class BaseRpcService:
         context.set_details(message)
 
     @staticmethod
+    def _set_unavailable_error(context, message: str = "Auction provider unavailable"):
+        context.set_code(grpc.StatusCode.UNAVAILABLE)
+        context.set_details(message)
+
+    @staticmethod
     def _set_internal_error(context, message: str = "Internal server error"):
         context.set_code(grpc.StatusCode.INTERNAL)
         context.set_details(message)
@@ -157,12 +173,8 @@ class BaseRpcService:
 
 
 class LotRpc(BaseRpcService, lot_pb2_grpc.LotServiceServicer):
-    TTL_LOT = 10 * 60
     TTL_CURRENT_BID = 10 * 60
-    TTL_SALE_HISTORY = 60 * 60
-    TTL_VIN_LOOKUP = 30 * 60
     TTL_CURRENT_LOTS = 60 * 60
-    TTL_AVERAGE_PRICE = 60 * 360
 
     def _create_lot_by_id_data(self, lot_id: int, site: str) -> LotByIDIn:
         site_enum = self._parse_site_enum(site)
@@ -172,8 +184,12 @@ class LotRpc(BaseRpcService, lot_pb2_grpc.LotServiceServicer):
         if hasattr(lot_data, "model_dump"):
             lot_dict = lot_data.model_dump(mode="json", exclude_none=True)
         else:
-            lot_dict = lot_data
-        return lot_pb2.Lot(**lot_dict)
+            lot_dict = dict(lot_data)
+
+        known = {field.name for field in lot_pb2.Lot.DESCRIPTOR.fields}
+        return lot_pb2.Lot(
+            **{key: value for key, value in lot_dict.items() if key in known}
+        )
 
     def _process_lot_response(self, lot, response_class):
         if isinstance(lot, list):
@@ -184,34 +200,21 @@ class LotRpc(BaseRpcService, lot_pb2_grpc.LotServiceServicer):
         response_lot = self._convert_to_lot_proto(lot)
         return response_class(lot=[response_lot])
 
-    def _prepare_cache_data(self, data: Any) -> Any:
-        if isinstance(data, list):
-            return [
-                item.model_dump(mode="json", exclude_none=True)
-                if hasattr(item, "model_dump")
-                else item
-                for item in data
-            ]
-        elif hasattr(data, "model_dump"):
-            return data.model_dump(mode="json", exclude_none=True)
-        return data
-
     async def _execute_with_cache(
         self,
         cache_key: str,
         api_method: EndpointSchema,
         api_params: Any,
         ttl: int,
-        transform_func: Optional[Callable] = None,
     ) -> Any:
         cached_data = await self.cache_manager.get_cached_data(cache_key)
         if cached_data:
-            return transform_func(cached_data) if transform_func else cached_data
+            return cached_data
 
         result = await self.api.request_with_schema(api_method, api_params)
 
         if result:
-            cache_data = self._prepare_cache_data(result)
+            cache_data = _serialize(result)
             await self.cache_manager.set_cache_data(cache_key, cache_data, ttl)
 
         return result
@@ -257,15 +260,8 @@ class LotRpc(BaseRpcService, lot_pb2_grpc.LotServiceServicer):
 
         self._log_request("get lot by id", lot_id=request.lot_id, site=request.site)
 
-        cache_key = CacheKeyBuilder.lot_by_id(request.lot_id, request.site)
-        data = self._create_lot_by_id_data(request.lot_id, request.site)
-
-        lot = await self._execute_with_cache(
-            cache_key=cache_key,
-            api_method=AuctionApiClient.GET_LOT_BY_ID_FOR_ALL_TIME,
-            api_params=data,
-            ttl=self.TTL_LOT,
-        )
+        site_enum = self._parse_site_enum(request.site)
+        lot = await get_lot_vin_or_lot_id(self.api, site_enum, str(request.lot_id))
 
         if not lot:
             self._set_not_found_error(context, "Lot not found")
@@ -304,14 +300,6 @@ class LotRpc(BaseRpcService, lot_pb2_grpc.LotServiceServicer):
             "get lot by vin or lot id", vin_or_lot_id=request.vin_or_lot_id
         )
 
-        cache_key = CacheKeyBuilder.lot_by_vin_or_id(vin_or_lot, request.site)
-
-        cached_lot = await self.cache_manager.get_cached_data(cache_key)
-        if cached_lot:
-            return self._process_lot_response(
-                cached_lot, lot_pb2.GetLotByVinOrLotResponse
-            )
-
         site_enum = self._parse_site_enum(request.site)
         lot = await get_lot_vin_or_lot_id(self.api, site_enum, vin_or_lot)
 
@@ -319,36 +307,24 @@ class LotRpc(BaseRpcService, lot_pb2_grpc.LotServiceServicer):
             self._set_not_found_error(context)
             return lot_pb2.GetLotByVinOrLotResponse()
 
-        cache_data = self._prepare_cache_data(lot if isinstance(lot, list) else [lot])
-        await self.cache_manager.set_cache_data(
-            cache_key, cache_data, self.TTL_VIN_LOOKUP
-        )
-
         return self._process_lot_response(lot, lot_pb2.GetLotByVinOrLotResponse)
 
     @handle_grpc_errors("GetSaleHistory")
     async def GetSaleHistory(self, request: lot_pb2.GetSaleHistoryRequest, context):
-        cache_key = CacheKeyBuilder.sale_history(request.lot_id, request.site)
         data = self._create_lot_by_id_data(request.lot_id, request.site)
 
-        lot = await self._execute_with_cache(
-            cache_key=cache_key,
-            api_method=AuctionApiClient.GET_LOT_HISTORY_BY_ID,
-            api_params=data,
-            ttl=self.TTL_SALE_HISTORY,
+        lot = await cached_provider_call(
+            self.api,
+            AuctionApiClient.GET_LOT_HISTORY_BY_ID,
+            data,
+            ttl=sale_history_ttl,
         )
 
         if not lot:
             self._set_not_found_error(context)
             return lot_pb2.GetSaleHistoryResponse()
 
-        lot_data = (
-            lot.model_dump(mode="json", exclude_none=True)
-            if hasattr(lot, "model_dump")
-            else lot
-        )
-
-        return lot_pb2.GetSaleHistoryResponse(lot=[lot_pb2.Lot(**lot_data)])
+        return lot_pb2.GetSaleHistoryResponse(lot=[self._convert_to_lot_proto(lot)])
 
     @handle_grpc_errors("GetCurrentLotsByFilters")
     async def GetCurrentLotsByFilters(
@@ -409,19 +385,12 @@ class LotRpc(BaseRpcService, lot_pb2_grpc.LotServiceServicer):
         }
 
         data = self._clean_request_data(data)
-        cache_key = CacheKeyBuilder.average_price(**data)
-
-        cached_price = await self.cache_manager.get_cached_data(cache_key)
-        if cached_price:
-            return self.transform_average_price_to_proto(cached_price)
-
-        prices = await self.api.request_with_schema(
-            AuctionApiClient.GET_AVERAGES_FOR_LOT, GetAveragedPriceIn(**data)
+        prices = await cached_provider_call(
+            self.api,
+            AuctionApiClient.GET_AVERAGES_FOR_LOT,
+            GetAveragedPriceIn(**data),
+            ttl=TTL_HISTORY_CARS_SIMILAR,
         )
 
         prices_data = prices.model_dump(mode="json", exclude_none=True)
-        await self.cache_manager.set_cache_data(
-            cache_key, prices_data, self.TTL_AVERAGE_PRICE
-        )
-
         return self.transform_average_price_to_proto(prices_data)

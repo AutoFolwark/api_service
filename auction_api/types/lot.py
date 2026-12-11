@@ -2,8 +2,7 @@ from datetime import UTC, datetime
 from enum import Enum
 from typing import Optional
 
-from pydantic import BaseModel, Field, HttpUrl, model_validator
-from requests.compat import has_simplejson
+from pydantic import BaseModel, Field, HttpUrl, model_serializer, model_validator
 
 from auction_api.utils import AuctionApiUtils
 from core.logger import logger
@@ -12,6 +11,17 @@ from core.logger import logger
 class FormGetType(str, Enum):
     HISTORY = "history"
     ACTIVE = "active"
+
+
+def _auction_name(site) -> str | None:
+    """History rows often carry only the numeric site. Keep a missing site unset."""
+    if isinstance(site, str) and site.isdigit():
+        site = int(site)
+    if not isinstance(site, int):
+        return None
+    if site not in AuctionApiUtils.AUCTION_NUM.values():
+        return None
+    return AuctionApiUtils.num_to_auction_name(site)
 
 
 class BasicLot(BaseModel):
@@ -69,11 +79,43 @@ class BasicLot(BaseModel):
     body_type: Optional[str] = None
     seller_type: Optional[str] = None
     vehicle_score: Optional[str] = None
+    # Present on catalog lots. Null stays off current-lot JSON; history lots keep it.
+    sale_count: Optional[int] = None
     form_get_type: FormGetType = Field(default=FormGetType.HISTORY)
+    form_get_type_explicit: bool = Field(default=False, exclude=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def record_explicit_form_get_type(cls, data):
+        if isinstance(data, dict):
+            if "form_get_type_explicit" in data:
+                data["form_get_type_explicit"] = bool(
+                    data.get("form_get_type_explicit")
+                )
+            else:
+                data["form_get_type_explicit"] = bool(data.get("form_get_type"))
+            if not data.get("base_site"):
+                data["base_site"] = _auction_name(data.get("site"))
+        return data
+
+    @model_serializer(mode="wrap")
+    def omit_empty_current_sale_count(self, handler):
+        payload = handler(self)
+        if (
+            isinstance(payload, dict)
+            and type(self) is BasicLot
+            and payload.get("sale_count") is None
+        ):
+            payload.pop("sale_count", None)
+        return payload
 
     @model_validator(mode="after")
     @classmethod
     def validate_together(cls, data):
+        # An explicit value wins. FastAPI re-validates every response against
+        # response_model, so a cached lot must not be re-derived from its dates.
+        if data.form_get_type_explicit:
+            return data
         try:
             auction_date = data.auction_date
             if auction_date:
@@ -83,7 +125,9 @@ class BasicLot(BaseModel):
                 else:
                     data.form_get_type = FormGetType.HISTORY
             else:
-                if hasattr(data, "sale_date"):
+                # Only a real sale date marks the lot archived. The field
+                # existing on the model is not enough.
+                if getattr(data, "sale_date", None):
                     data.form_get_type = FormGetType.HISTORY
         except Exception as e:
             logger.exception(f"Failed to parse auction_date: {e}")

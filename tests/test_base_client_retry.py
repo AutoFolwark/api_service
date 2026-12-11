@@ -6,7 +6,11 @@ import pytest
 from pydantic import BaseModel
 from rfc9457 import BadRequestProblem, NotFoundProblem
 
-from basic_api.base_client import REQUEST_ATTEMPTS, BaseClient
+from basic_api.base_client import (
+    REQUEST_ATTEMPTS,
+    BaseClient,
+    ProviderUnavailableProblem,
+)
 from basic_api.types import BaseClientIn
 
 
@@ -140,10 +144,43 @@ def test_logs_json_error_body_without_format_error():
     )
     schema = SimpleNamespace(method="GET", endpoint="lots")
 
-    with pytest.raises(NotFoundProblem):
+    with pytest.raises(BadRequestProblem):
         _run(client.request_with_schema(schema, _Query()))
 
     assert http.calls == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "problem"),
+    [
+        (404, NotFoundProblem),
+        (400, BadRequestProblem),
+        (422, BadRequestProblem),
+        (401, ProviderUnavailableProblem),
+        (403, ProviderUnavailableProblem),
+        (429, ProviderUnavailableProblem),
+    ],
+)
+def test_only_a_provider_404_is_not_found(status, problem):
+    client, _http = _client([httpx.Response(status, content=b"{}")])
+    schema = SimpleNamespace(method="GET", endpoint="lots")
+
+    with pytest.raises(problem) as exc_info:
+        _run(client.request_with_schema(schema, _Query()))
+
+    assert type(exc_info.value) is problem
+
+
+def test_server_error_after_retries_is_provider_unavailable():
+    client, http = _client([httpx.Response(503, content=b"down")] * REQUEST_ATTEMPTS)
+    schema = SimpleNamespace(method="GET", endpoint="lots")
+
+    with pytest.raises(ProviderUnavailableProblem) as exc_info:
+        _run(client.request_with_schema(schema, _Query()))
+
+    assert http.calls == REQUEST_ATTEMPTS
+    assert exc_info.value.status == 502
+    assert "secret" not in str(exc_info.value.detail)
 
 
 def test_logs_json_server_error_body_without_format_error():
